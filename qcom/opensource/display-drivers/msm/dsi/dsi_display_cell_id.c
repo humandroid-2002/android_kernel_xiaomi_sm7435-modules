@@ -164,11 +164,19 @@ static ssize_t max_brightness_clone_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(max_brightness_clone);
 
+static ssize_t flatmode_check_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "0\n");
+}
+static DEVICE_ATTR_RO(flatmode_check);
+
 static struct attribute *dsi_display_cell_id_attrs[] = {
 	&dev_attr_cell_id.attr,
 	&dev_attr_panel_info.attr,
 	&dev_attr_brightness_clone.attr,
 	&dev_attr_max_brightness_clone.attr,
+	&dev_attr_flatmode_check.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(dsi_display_cell_id);
