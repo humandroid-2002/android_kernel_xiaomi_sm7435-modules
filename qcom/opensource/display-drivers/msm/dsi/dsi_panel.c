@@ -4685,8 +4685,13 @@ int dsi_panel_set_nolp(struct dsi_panel *panel)
 		DSI_ERR("[%s] failed to send DSI_CMD_SET_NOLP cmd, rc=%d\n",
 		       panel->name, rc);
 
-	if (panel->mi.hbm_reg53 || dsi_panel_mi_has_doze(panel))
-		dsi_panel_update_backlight(panel, panel->mi.last_bl_lvl);
+	if (panel->mi.hbm_reg53 || dsi_panel_mi_has_doze(panel)) {
+		u32 bl_lvl = panel->mi.last_nonzero_bl_lvl ?
+				panel->mi.last_nonzero_bl_lvl :
+				panel->mi.last_bl_lvl;
+
+		dsi_panel_update_backlight(panel, bl_lvl);
+	}
 exit:
 	mutex_unlock(&panel->panel_lock);
 	return rc;

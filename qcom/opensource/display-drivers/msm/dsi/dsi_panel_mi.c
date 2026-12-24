@@ -3,6 +3,7 @@
  * Copyright (C) 2026 The LineageOS Project
  */
 
+#include <linux/atomic.h>
 #include <linux/delay.h>
 #include <linux/gpio.h>
 #include <linux/interrupt.h>
@@ -18,6 +19,7 @@
 
 #define SMEM_SW_DISPLAY_LHBM_TABLE 498
 #define SMEM_SW_DISPLAY_VDC_TABLE 501
+#define DSI_PANEL_MI_DEFAULT_MAX_BRIGHTNESS_CLONE 4095
 
 /*
  * The bootloader stores the calibrated local HBM gamma of Novatek panels in
@@ -265,6 +267,21 @@ void dsi_panel_mi_parse(struct dsi_panel *panel)
 	mi->doze_nolp = utils->read_bool(utils->data,
 			"mi,aod-nolp-command-enabled");
 
+	if (utils->read_u32(utils->data, "mi,max-brightness-clone",
+			&mi->max_brightness_clone) ||
+	    !mi->max_brightness_clone)
+		mi->max_brightness_clone =
+				DSI_PANEL_MI_DEFAULT_MAX_BRIGHTNESS_CLONE;
+	if (utils->read_u32(utils->data, "mi,normal-max-brightness-clone",
+			&mi->normal_max_brightness_clone))
+		mi->normal_max_brightness_clone =
+				DSI_PANEL_MI_DEFAULT_MAX_BRIGHTNESS_CLONE;
+	mi->thermal_max_brightness_clone = mi->max_brightness_clone;
+	mi->thermal_dimming_enabled = utils->read_bool(utils->data,
+			"mi,thermal-dimming-flag");
+	mi->user_brightness_clone = 0;
+	atomic_set(&mi->real_brightness_clone, 0);
+
 	utils->read_u32(utils->data, "mi,doze-hbm-dbv-level", &mi->doze_hbm_dbv);
 	utils->read_u32(utils->data, "mi,doze-lbm-dbv-level", &mi->doze_lbm_dbv);
 	if (mi->doze_hbm_dbv && mi->doze_lbm_dbv)
@@ -401,6 +418,8 @@ bool dsi_panel_mi_set_backlight(struct dsi_panel *panel, u32 *bl_lvl)
 	u32 dbv = hbm ? *bl_lvl - normal_max - 1 : *bl_lvl;
 
 	mi->last_bl_lvl = *bl_lvl;
+	if (*bl_lvl && !mi->doze)
+		mi->last_nonzero_bl_lvl = *bl_lvl;
 
 	/* Applied when local HBM is turned off */
 	if (mi->lhbm_nits)
@@ -452,6 +471,40 @@ bool dsi_panel_mi_set_backlight(struct dsi_panel *panel, u32 *bl_lvl)
 		*bl_lvl = min(*bl_lvl, normal_max);
 
 	return false;
+}
+
+u32 dsi_panel_mi_set_brightness_clone(struct dsi_panel *panel,
+		u32 brightness_clone)
+{
+	struct dsi_panel_mi *mi = &panel->mi;
+	u32 real = brightness_clone;
+
+	mutex_lock(&panel->panel_lock);
+
+	mi->user_brightness_clone = brightness_clone;
+
+	if (!mi->thermal_dimming_enabled &&
+	    real > mi->thermal_max_brightness_clone)
+		real = mi->thermal_max_brightness_clone;
+
+	if (real > mi->max_brightness_clone)
+		real = mi->max_brightness_clone;
+
+	atomic_set(&mi->real_brightness_clone, real);
+
+	mutex_unlock(&panel->panel_lock);
+
+	return real;
+}
+
+u32 dsi_panel_mi_get_brightness_clone(struct dsi_panel *panel)
+{
+	return atomic_read(&panel->mi.real_brightness_clone);
+}
+
+u32 dsi_panel_mi_get_max_brightness_clone(struct dsi_panel *panel)
+{
+	return READ_ONCE(panel->mi.max_brightness_clone);
 }
 
 void dsi_panel_mi_leave_hbm(struct dsi_panel *panel)

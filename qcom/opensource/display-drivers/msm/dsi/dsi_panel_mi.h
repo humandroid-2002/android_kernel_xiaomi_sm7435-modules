@@ -29,6 +29,13 @@ enum dsi_panel_mi_doze {
  *                which is selected through register 0x53.
  * @hbm_active:   Panel is currently in HBM mode.
  * @last_bl_lvl:  Last backlight level requested by the display driver.
+ * @last_nonzero_bl_lvl: Last non-zero backlight level requested outside doze.
+ * @user_brightness_clone: Last brightness clone level written by user space.
+ * @real_brightness_clone: Brightness clone level after thermal and range clamps.
+ * @max_brightness_clone: Maximum brightness clone level supported by the panel.
+ * @normal_max_brightness_clone: Maximum brightness clone level in normal mode.
+ * @thermal_max_brightness_clone: Brightness clone cap enforced by thermal.
+ * @thermal_dimming_enabled: Thermal dimming is handled by user space.
  * @doze_nolp:    Leave doze through the doze HBM/LBM specific NOLP commands.
  * @doze_hbm_threshold: Doze backlight levels above this select doze HBM.
  * @doze:         Panel is in a low power mode.
@@ -94,6 +101,14 @@ struct dsi_panel_mi {
 	bool hbm_reg53;
 	bool hbm_active;
 	u32 last_bl_lvl;
+	u32 last_nonzero_bl_lvl;
+
+	u32 user_brightness_clone;
+	atomic_t real_brightness_clone;
+	u32 max_brightness_clone;
+	u32 normal_max_brightness_clone;
+	u32 thermal_max_brightness_clone;
+	bool thermal_dimming_enabled;
 
 	bool doze_nolp;
 	u32 doze_hbm_threshold;
@@ -172,6 +187,11 @@ int dsi_panel_mi_update_cmd_set(struct dsi_panel *panel,
 		enum dsi_cmd_set_type type, u8 reg, const u8 *val, size_t len);
 
 bool dsi_panel_mi_set_backlight(struct dsi_panel *panel, u32 *bl_lvl);
+
+u32 dsi_panel_mi_set_brightness_clone(struct dsi_panel *panel,
+		u32 brightness_clone);
+u32 dsi_panel_mi_get_brightness_clone(struct dsi_panel *panel);
+u32 dsi_panel_mi_get_max_brightness_clone(struct dsi_panel *panel);
 
 void dsi_panel_mi_leave_hbm(struct dsi_panel *panel);
 

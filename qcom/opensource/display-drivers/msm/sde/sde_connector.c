@@ -137,12 +137,17 @@ static int sde_backlight_device_update_status(struct backlight_device *bd)
 
 	brightness = bd->props.brightness;
 
+	display = (struct dsi_display *) c_conn->display;
+	if (brightness && bd->props.power == FB_BLANK_UNBLANK &&
+	    !(bd->props.state & (BL_CORE_FBBLANK | BL_CORE_SUSPENDED)) &&
+	    !display->panel->mi.doze)
+		c_conn->last_nonzero_bl_level = brightness;
+
 	if ((bd->props.power != FB_BLANK_UNBLANK) ||
 			(bd->props.state & BL_CORE_FBBLANK) ||
 			(bd->props.state & BL_CORE_SUSPENDED))
 		brightness = 0;
 
-	display = (struct dsi_display *) c_conn->display;
 	if (brightness > display->panel->bl_config.brightness_max_level)
 		brightness = display->panel->bl_config.brightness_max_level;
 	if (brightness > c_conn->thermal_max_brightness)
@@ -309,6 +314,7 @@ static int sde_backlight_setup(struct sde_connector *c_conn,
 	props.power = FB_BLANK_UNBLANK;
 	props.max_brightness = bl_config->brightness_max_level;
 	props.brightness = bl_config->brightness_default_level;
+	c_conn->last_nonzero_bl_level = bl_config->brightness_default_level;
 	snprintf(bl_node_name, BL_NODE_NAME_SIZE, "panel%u-backlight",
 							display_count);
 	c_conn->bl_device = backlight_device_register(bl_node_name, dev->dev, c_conn,
@@ -1244,6 +1250,14 @@ void sde_connector_helper_bridge_enable(struct drm_connector *connector)
 	c_conn->allow_bl_update = true;
 
 	if (!sde_in_trusted_vm(sde_kms) && c_conn->bl_device && !display->poms_pending) {
+		/*
+		 * Screen-off writes brightness 0, which would override the
+		 * level restored by NOLP when the panel is enabled again.
+		 */
+		if (!c_conn->bl_device->props.brightness &&
+		    c_conn->last_nonzero_bl_level)
+			c_conn->bl_device->props.brightness =
+					c_conn->last_nonzero_bl_level;
 		c_conn->bl_device->props.power = FB_BLANK_UNBLANK;
 		c_conn->bl_device->props.state &= ~BL_CORE_FBBLANK;
 		backlight_update_status(c_conn->bl_device);

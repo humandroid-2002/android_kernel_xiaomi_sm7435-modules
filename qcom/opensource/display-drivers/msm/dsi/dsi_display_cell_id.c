@@ -4,15 +4,21 @@
  * Copyright (C) 2026 The LineageOS Project
  */
 
+#include <linux/atomic.h>
+#include <linux/backlight.h>
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/kdev_t.h>
+#include <linux/kstrtox.h>
+#include <linux/math.h>
 #include <linux/moduleparam.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
 
 #include "dsi_defs.h"
 #include "dsi_display.h"
+#include "dsi_panel.h"
+#include "sde_connector.h"
 
 #define DSI_DISPLAY_CELL_ID_LEN 32
 
@@ -80,9 +86,89 @@ static ssize_t panel_info_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(panel_info);
 
+static ssize_t brightness_clone_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct dsi_display *display = dsi_display_cell_id_primary();
+
+	if (!display || !display->panel)
+		return -ENODEV;
+
+	return sysfs_emit(buf, "%u\n",
+			dsi_panel_mi_get_brightness_clone(display->panel));
+}
+
+static ssize_t brightness_clone_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct dsi_display *display;
+	struct dsi_panel *panel;
+	struct sde_connector *c_conn;
+	struct backlight_device *bl_device = NULL;
+	u32 raw, real, max_clone, max_ui, ui;
+	int rc;
+
+	rc = kstrtou32(buf, 0, &raw);
+	if (rc)
+		return rc;
+
+	display = dsi_display_cell_id_primary();
+	if (!display || !display->panel)
+		return -ENODEV;
+
+	panel = display->panel;
+	real = dsi_panel_mi_set_brightness_clone(panel, raw);
+
+	max_clone = dsi_panel_mi_get_max_brightness_clone(panel);
+	max_ui = panel->bl_config.brightness_max_level;
+
+	if (!real) {
+		ui = 0;
+	} else if (max_clone <= 1 || max_ui <= 1) {
+		ui = max_ui ? max_ui : 1;
+	} else {
+		if (real > max_clone)
+			real = max_clone;
+		ui = DIV_ROUND_CLOSEST((u64)(real - 1) * (max_ui - 1),
+				max_clone - 1) + 1;
+	}
+
+	if (display->drm_conn) {
+		c_conn = to_sde_connector(display->drm_conn);
+		bl_device = c_conn->bl_device;
+	}
+
+	if (bl_device) {
+		rc = backlight_device_set_brightness(bl_device, ui);
+		if (rc)
+			DSI_ERR("[%s] failed to set brightness clone %u (ui %u), rc=%d\n",
+					panel->name, real, ui, rc);
+	}
+
+	sysfs_notify(&dev->kobj, NULL, "brightness_clone");
+
+	return count;
+}
+static DEVICE_ATTR_RW(brightness_clone);
+
+static ssize_t max_brightness_clone_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct dsi_display *display = dsi_display_cell_id_primary();
+
+	if (!display || !display->panel)
+		return -ENODEV;
+
+	return sysfs_emit(buf, "%u\n",
+			dsi_panel_mi_get_max_brightness_clone(display->panel));
+}
+static DEVICE_ATTR_RO(max_brightness_clone);
+
 static struct attribute *dsi_display_cell_id_attrs[] = {
 	&dev_attr_cell_id.attr,
 	&dev_attr_panel_info.attr,
+	&dev_attr_brightness_clone.attr,
+	&dev_attr_max_brightness_clone.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(dsi_display_cell_id);
@@ -91,11 +177,13 @@ static const struct class dsi_display_mi_class = {
 	.name = "mi_display",
 };
 
+static struct device *dsi_display_feature_dev;
 static struct device *dsi_display_cell_id_dev;
+static bool dsi_display_mi_class_registered;
 
 void dsi_display_cell_id_register(void)
 {
-	struct device *dev;
+	struct device *feature_dev, *dev;
 	int rc;
 
 	rc = class_register(&dsi_display_mi_class);
@@ -103,25 +191,47 @@ void dsi_display_cell_id_register(void)
 		DSI_ERR("failed to register mi_display class, rc=%d\n", rc);
 		return;
 	}
+	dsi_display_mi_class_registered = true;
 
-	dev = device_create_with_groups(&dsi_display_mi_class, NULL,
+	feature_dev = device_create(&dsi_display_mi_class, NULL,
+			MKDEV(0, 0), NULL, "disp_feature");
+	if (IS_ERR(feature_dev)) {
+		DSI_ERR("failed to create disp_feature, rc=%ld\n",
+				PTR_ERR(feature_dev));
+		class_unregister(&dsi_display_mi_class);
+		dsi_display_mi_class_registered = false;
+		return;
+	}
+
+	dev = device_create_with_groups(&dsi_display_mi_class, feature_dev,
 			MKDEV(0, 0), NULL, dsi_display_cell_id_groups,
 			"disp-DSI-0");
 	if (IS_ERR(dev)) {
 		DSI_ERR("failed to create disp-DSI-0, rc=%ld\n", PTR_ERR(dev));
+		device_unregister(feature_dev);
 		class_unregister(&dsi_display_mi_class);
+		dsi_display_mi_class_registered = false;
 		return;
 	}
 
+	dsi_display_feature_dev = feature_dev;
 	dsi_display_cell_id_dev = dev;
 }
 
 void dsi_display_cell_id_unregister(void)
 {
-	if (!dsi_display_cell_id_dev)
-		return;
+	if (dsi_display_cell_id_dev) {
+		device_unregister(dsi_display_cell_id_dev);
+		dsi_display_cell_id_dev = NULL;
+	}
 
-	device_unregister(dsi_display_cell_id_dev);
-	dsi_display_cell_id_dev = NULL;
-	class_unregister(&dsi_display_mi_class);
+	if (dsi_display_feature_dev) {
+		device_unregister(dsi_display_feature_dev);
+		dsi_display_feature_dev = NULL;
+	}
+
+	if (dsi_display_mi_class_registered) {
+		class_unregister(&dsi_display_mi_class);
+		dsi_display_mi_class_registered = false;
+	}
 }
