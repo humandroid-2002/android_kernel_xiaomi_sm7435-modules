@@ -29,12 +29,42 @@ struct xiaomi_touch_interface {
 	 */
 	int (*get_mode_value)(void *private, enum touch_mode mode);
 
+	int (*set_legacy_mode)(void *private, int mode, int value);
+
 	/*
 	 * Private data from the touchscreen driver.
 	 * This typically contains the core data necessary for the callbacks.
 	 */
 	void *private;
 };
+
+enum xiaomi_touch_legacy_mode {
+	XIAOMI_TOUCH_MODE_GAME = 0,
+	XIAOMI_TOUCH_MODE_ACTIVE = 1,
+	XIAOMI_TOUCH_MODE_UP_THRESHOLD = 2,
+	XIAOMI_TOUCH_MODE_TOLERANCE = 3,
+	XIAOMI_TOUCH_MODE_AIM_SENSITIVITY = 4,
+	XIAOMI_TOUCH_MODE_TAP_STABILITY = 5,
+	XIAOMI_TOUCH_MODE_EXPERT = 6,
+	XIAOMI_TOUCH_MODE_EDGE_FILTER = 7,
+	XIAOMI_TOUCH_MODE_PANEL_ORIENTATION = 8,
+	XIAOMI_TOUCH_MODE_REPORT_RATE = 9,
+	XIAOMI_TOUCH_MODE_FOD_ENABLE = 10,
+	XIAOMI_TOUCH_MODE_AOD_ENABLE = 11,
+	XIAOMI_TOUCH_MODE_RESIST_RF = 12,
+	XIAOMI_TOUCH_MODE_IDLE_TIME = 13,
+	XIAOMI_TOUCH_MODE_DOUBLETAP = 14,
+	XIAOMI_TOUCH_MODE_GRIP = 15,
+	XIAOMI_TOUCH_MODE_FOD_ICON_ENABLE = 16,
+	XIAOMI_TOUCH_MODE_NONUI = 17,
+	XIAOMI_TOUCH_MODE_DEBUG_LEVEL = 18,
+	XIAOMI_TOUCH_MODE_POWER_STATUS = 19,
+	XIAOMI_TOUCH_MODE_FOD_LONGPRESS = 20,
+	XIAOMI_TOUCH_MODE_SINGLETAP = 21,
+	XIAOMI_TOUCH_MODE_NUM = 22,
+};
+
+#define XIAOMI_TOUCH_LEGACY_MODE_MAX 1024
 
 enum touch_id {
 	TOUCH_ID_PRIMARY,

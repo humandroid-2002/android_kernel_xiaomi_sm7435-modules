@@ -38,6 +38,7 @@ enum dsi_panel_mi_doze {
  * @thermal_dimming_enabled: Thermal dimming is handled by user space.
  * @doze_nolp:    Leave doze through the doze HBM/LBM specific NOLP commands.
  * @doze_hbm_threshold: Doze backlight levels above this select doze HBM.
+ * @doze_brightness: Doze brightness state requested by MI-SF.
  * @doze:         Panel is in a low power mode.
  * @doze_active:  Doze brightness mode currently set on the panel.
  * @doze_hbm_dbv: DBV set by the doze HBM commands.
@@ -56,8 +57,10 @@ enum dsi_panel_mi_doze {
  * @lhbm_df_min:  Minimum of register 0xDF, which is 4 times the DBV.
  * @lhbm_b2_min:  Minimum of register 0xB2, which is the DBV.
  * @lhbm_nits:    Active local HBM brightness, 0 if off.
- * @lhbm_white:   Calibrated white gamma (register 0xD0).
+ * @lhbm_white:   Calibrated white 1000 nit gamma (register 0xD0).
  * @lhbm_white_valid: @lhbm_white was provided by the bootloader.
+ * @lhbm_white_110: Calibrated white 110 nit gamma (register 0xD0).
+ * @lhbm_white_110_valid: @lhbm_white_110 was provided by the bootloader.
  * @lhbm_63_c5:   Local HBM commands take the alpha gain in register 0x63
  *                and the calibrated gamma in register 0xC5.
  * @lhbm_rgb:     Calibrated white 1000 nit, green 500 nit and white 110 nit
@@ -112,6 +115,7 @@ struct dsi_panel_mi {
 
 	bool doze_nolp;
 	u32 doze_hbm_threshold;
+	u32 doze_brightness;
 	bool doze;
 	enum dsi_panel_mi_doze doze_active;
 	u32 doze_hbm_dbv;
@@ -132,6 +136,8 @@ struct dsi_panel_mi {
 	u32 lhbm_nits;
 	u8 lhbm_white[6];
 	bool lhbm_white_valid;
+	u8 lhbm_white_110[6];
+	bool lhbm_white_110_valid;
 	bool lhbm_63_c5;
 	u8 lhbm_rgb[18];
 	bool lhbm_d1;
@@ -200,6 +206,8 @@ void dsi_panel_mi_reset_state(struct dsi_panel *panel);
 bool dsi_panel_mi_has_doze(struct dsi_panel *panel);
 
 int dsi_panel_mi_set_doze(struct dsi_panel *panel, bool doze);
+int dsi_panel_mi_set_doze_brightness(struct dsi_panel *panel,
+		u32 doze_brightness);
 
 int dsi_panel_mi_set_lhbm(struct dsi_panel *panel, u32 nits);
 

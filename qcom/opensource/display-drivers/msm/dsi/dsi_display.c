@@ -16,6 +16,7 @@
 #include "sde_encoder.h"
 #include "msm_mmu.h"
 #include "dsi_display.h"
+#include "dsi_display_feature.h"
 #include "dsi_panel.h"
 #include "dsi_ctrl.h"
 #include "dsi_ctrl_hw.h"
@@ -9154,15 +9155,17 @@ void __init dsi_display_register(void)
 
 	dsi_display_parse_boot_display_selection();
 
-	platform_driver_register(&dsi_display_driver);
-
+	dsi_display_feature_register();
 	dsi_display_cell_id_register();
+
+	platform_driver_register(&dsi_display_driver);
 }
 
 void __exit dsi_display_unregister(void)
 {
-	dsi_display_cell_id_unregister();
 	platform_driver_unregister(&dsi_display_driver);
+	dsi_display_cell_id_unregister();
+	dsi_display_feature_unregister();
 	dsi_ctrl_drv_unregister();
 	dsi_phy_drv_unregister();
 }

@@ -7,11 +7,14 @@
 #include <linux/delay.h>
 #include <linux/gpio.h>
 #include <linux/interrupt.h>
+#include <linux/minmax.h>
 #include <linux/of_gpio.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/soc/qcom/smem.h>
 #include <video/mipi_display.h>
+
+#include <drm/mi_disp.h>
 
 #include "dsi_panel.h"
 #include "dsi_panel_mi.h"
@@ -23,51 +26,76 @@
 
 /*
  * The bootloader stores the calibrated local HBM gamma of Novatek panels in
- * SMEM, as 12 bit R, G and B values. mi,local-hbm-white-param-offset gives the
- * offset of the 1000 nit values, which are optionally scaled by
- * mi,local-hbm-white-scale percent per channel.
+ * SMEM, as 12 bit R, G and B values. mi,local-hbm-white-param-offsets gives
+ * the offsets of the 1000 nit and 110 nit values, which are optionally scaled
+ * by mi,local-hbm-white-scale percent per channel and offset by
+ * mi,local-hbm-white-110nit-add for the 110 nit values.
  */
 static void dsi_panel_mi_parse_lhbm_white(struct dsi_panel *panel)
 {
 	struct dsi_parser_utils *utils = &panel->utils;
 	struct dsi_panel_mi *mi = &panel->mi;
-	u32 offset, scale[3], val;
+	u32 offsets[2], scale[3], add = 0, val;
 	size_t size;
-	u8 *table;
-	int i;
+	u8 *table, *dst;
+	int count, i, j;
 
-	if (utils->read_u32(utils->data, "mi,local-hbm-white-param-offset",
-			&offset))
-		return;
-
-	table = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_SW_DISPLAY_LHBM_TABLE,
-			&size);
-	if (IS_ERR_OR_NULL(table) || offset + sizeof(mi->lhbm_white) > size) {
-		DSI_INFO("[%s] no local hbm calibration\n", panel->name);
+	count = utils->count_u32_elems(utils->data,
+			"mi,local-hbm-white-param-offsets");
+	if (count >= ARRAY_SIZE(offsets)) {
+		if (utils->read_u32_array(utils->data,
+				"mi,local-hbm-white-param-offsets",
+				offsets, ARRAY_SIZE(offsets)))
+			return;
+		count = ARRAY_SIZE(offsets);
+	} else if (!utils->read_u32(utils->data,
+			"mi,local-hbm-white-param-offset", &offsets[0])) {
+		count = 1;
+	} else {
 		return;
 	}
 
-	memcpy(mi->lhbm_white, &table[offset], sizeof(mi->lhbm_white));
-	for (i = 0; i < 3; i++) {
-		if (!mi->lhbm_white[i * 2] && !mi->lhbm_white[i * 2 + 1]) {
-			DSI_ERR("[%s] invalid local hbm calibration\n",
-					panel->name);
-			return;
-		}
+	table = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_SW_DISPLAY_LHBM_TABLE,
+			&size);
+	if (IS_ERR_OR_NULL(table)) {
+		DSI_INFO("[%s] no local hbm calibration\n", panel->name);
+		return;
 	}
 
 	if (utils->read_u32_array(utils->data, "mi,local-hbm-white-scale",
 			scale, 3))
 		scale[0] = scale[1] = scale[2] = 100;
+	utils->read_u32(utils->data, "mi,local-hbm-white-110nit-add", &add);
 
-	for (i = 0; i < 3; i++) {
-		val = (mi->lhbm_white[i * 2] << 8) | mi->lhbm_white[i * 2 + 1];
-		val = DIV_ROUND_CLOSEST(val * scale[i], 100);
-		mi->lhbm_white[i * 2] = val >> 8;
-		mi->lhbm_white[i * 2 + 1] = val & 0xff;
+	for (i = 0; i < count; i++) {
+		dst = i ? mi->lhbm_white_110 : mi->lhbm_white;
+		if (offsets[i] + sizeof(mi->lhbm_white) > size) {
+			DSI_ERR("[%s] invalid local hbm calibration offset\n",
+					panel->name);
+			continue;
+		}
+		memcpy(dst, &table[offsets[i]], sizeof(mi->lhbm_white));
+		for (j = 0; j < 3; j++) {
+			if (!dst[j * 2] && !dst[j * 2 + 1]) {
+				DSI_ERR("[%s] invalid local hbm calibration\n",
+						panel->name);
+				break;
+			}
+			val = (dst[j * 2] << 8) | dst[j * 2 + 1];
+			val = DIV_ROUND_CLOSEST(val * scale[j], 100);
+			if (i)
+				val += add;
+			val = clamp(val, 0U, 0xfffU);
+			dst[j * 2] = val >> 8;
+			dst[j * 2 + 1] = val & 0xff;
+		}
+		if (j == 3) {
+			if (i)
+				mi->lhbm_white_110_valid = true;
+			else
+				mi->lhbm_white_valid = true;
+		}
 	}
-
-	mi->lhbm_white_valid = true;
 }
 
 /*
@@ -354,6 +382,21 @@ void dsi_panel_mi_parse_cmd_update(struct dsi_panel_cmd_set *set,
 		set->updates[i].len = arr[i * 3 + 2];
 	}
 	set->update_count = count / 3;
+
+	for (i = 0; i < set->update_count; i++) {
+		struct dsi_cmd_desc *cmd;
+		const u8 *payload;
+
+		if (set->updates[i].index >= set->count)
+			continue;
+		cmd = &set->cmds[set->updates[i].index];
+		payload = cmd->msg.tx_buf;
+		if (!payload || !cmd->msg.tx_len)
+			continue;
+		if (payload[0] == set->updates[i].reg &&
+		    set->updates[i].len >= cmd->msg.tx_len)
+			set->updates[i].len = cmd->msg.tx_len - 1;
+	}
 exit:
 	kfree(arr);
 }
@@ -526,6 +569,7 @@ void dsi_panel_mi_reset_state(struct dsi_panel *panel)
 {
 	panel->mi.hbm_active = false;
 	panel->mi.doze = false;
+	panel->mi.doze_brightness = DOZE_TO_NORMAL;
 	panel->mi.doze_active = DSI_PANEL_MI_DOZE_OFF;
 	panel->mi.lhbm_nits = 0;
 	panel->mi.bl_sync = false;
@@ -559,25 +603,21 @@ static int dsi_panel_mi_set_dbv_lp(struct dsi_panel *panel, u32 dbv)
 
 static enum dsi_panel_mi_doze dsi_panel_mi_doze_target(struct dsi_panel_mi *mi)
 {
+	if (mi->doze_brightness == DOZE_BRIGHTNESS_HBM)
+		return DSI_PANEL_MI_DOZE_HBM;
+	if (mi->doze_brightness == DOZE_BRIGHTNESS_LBM)
+		return DSI_PANEL_MI_DOZE_LBM;
+
 	return mi->last_bl_lvl > mi->doze_hbm_threshold ?
 			DSI_PANEL_MI_DOZE_HBM : DSI_PANEL_MI_DOZE_LBM;
 }
 
-int dsi_panel_mi_set_doze(struct dsi_panel *panel, bool doze)
+static int dsi_panel_mi_apply_doze(struct dsi_panel *panel,
+		enum dsi_panel_mi_doze target)
 {
 	struct dsi_panel_mi *mi = &panel->mi;
-	enum dsi_panel_mi_doze target = DSI_PANEL_MI_DOZE_OFF;
 	enum dsi_cmd_set_type type;
 	int rc;
-
-	mi->doze = doze;
-
-	/* Applied when local HBM is turned off */
-	if (mi->lhbm_nits)
-		return 0;
-
-	if (doze)
-		target = dsi_panel_mi_doze_target(mi);
 
 	if (target == mi->doze_active)
 		return 0;
@@ -616,6 +656,56 @@ int dsi_panel_mi_set_doze(struct dsi_panel *panel, bool doze)
 		dsi_panel_mi_queue_dimming(panel);
 
 	mi->doze_active = target;
+
+	return rc;
+}
+
+int dsi_panel_mi_set_doze(struct dsi_panel *panel, bool doze)
+{
+	struct dsi_panel_mi *mi = &panel->mi;
+
+	mi->doze = doze;
+	if (!doze)
+		mi->doze_brightness = DOZE_TO_NORMAL;
+
+	/* Applied when local HBM is turned off */
+	if (mi->lhbm_nits)
+		return 0;
+
+	return dsi_panel_mi_apply_doze(panel, doze ?
+			dsi_panel_mi_doze_target(mi) :
+			DSI_PANEL_MI_DOZE_OFF);
+}
+
+int dsi_panel_mi_set_doze_brightness(struct dsi_panel *panel,
+		u32 doze_brightness)
+{
+	struct dsi_panel_mi *mi = &panel->mi;
+	enum dsi_panel_mi_doze target;
+	int rc = 0;
+
+	if (!is_support_doze_brightness(doze_brightness))
+		return -EINVAL;
+
+	mutex_lock(&panel->panel_lock);
+	if (!panel->panel_initialized) {
+		mutex_unlock(&panel->panel_lock);
+		return -EAGAIN;
+	}
+
+	mi->doze_brightness = doze_brightness;
+	if (doze_brightness == DOZE_TO_NORMAL) {
+		mutex_unlock(&panel->panel_lock);
+		return 0;
+	}
+
+	mi->doze = true;
+	if (!mi->lhbm_nits) {
+		target = doze_brightness == DOZE_BRIGHTNESS_HBM ?
+				DSI_PANEL_MI_DOZE_HBM : DSI_PANEL_MI_DOZE_LBM;
+		rc = dsi_panel_mi_apply_doze(panel, target);
+	}
+	mutex_unlock(&panel->panel_lock);
 
 	return rc;
 }
@@ -694,7 +784,7 @@ static u32 dsi_panel_mi_normal_dbv(struct dsi_panel *panel)
  * times. 0x51 gets the limited DBV as well.
  */
 static void dsi_panel_mi_lhbm_63_c5(struct dsi_panel *panel,
-		enum dsi_cmd_set_type type, u32 dbv)
+		enum dsi_cmd_set_type type, u32 dbv, u32 block)
 {
 	struct dsi_panel_mi *mi = &panel->mi;
 	u8 reg63[4], regc5[18];
@@ -719,7 +809,7 @@ static void dsi_panel_mi_lhbm_63_c5(struct dsi_panel *panel,
 	}
 
 	for (i = 0; i < 3; i++)
-		memcpy(&regc5[i * 6], mi->lhbm_rgb, 6);
+		memcpy(&regc5[i * 6], &mi->lhbm_rgb[block], 6);
 
 	dsi_panel_mi_update_param(panel, type, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
 			dbv);
@@ -727,34 +817,82 @@ static void dsi_panel_mi_lhbm_63_c5(struct dsi_panel *panel,
 	dsi_panel_mi_update_cmd_set(panel, type, 0xc5, regc5, sizeof(regc5));
 }
 
-static int dsi_panel_mi_lhbm_on(struct dsi_panel *panel)
+static bool dsi_panel_mi_lhbm_is_hlpm(enum dsi_cmd_set_type type)
+{
+	return type == DSI_CMD_SET_MI_LHBM_HLPM_WHITE_1000NIT ||
+		type == DSI_CMD_SET_MI_LHBM_HLPM_WHITE_110NIT;
+}
+
+static u32 dsi_panel_mi_lhbm_block(enum dsi_cmd_set_type type)
+{
+	switch (type) {
+	case DSI_CMD_SET_MI_LHBM_NORMAL_GREEN_500NIT:
+		return 6;
+	case DSI_CMD_SET_MI_LHBM_NORMAL_WHITE_110NIT:
+	case DSI_CMD_SET_MI_LHBM_HLPM_WHITE_110NIT:
+		return 12;
+	default:
+		return 0;
+	}
+}
+
+static int dsi_panel_mi_lhbm_on(struct dsi_panel *panel, u32 nits)
 {
 	struct dsi_panel_mi *mi = &panel->mi;
+	struct dsi_panel_cmd_set *set;
 	enum dsi_cmd_set_type type;
-	u32 dbv, alpha;
+	const u16 *table;
+	u32 alpha_size, dbv, alpha, block;
+	bool doze = mi->doze_active != DSI_PANEL_MI_DOZE_OFF;
 	int rc;
 
-	if (mi->doze_active != DSI_PANEL_MI_DOZE_OFF) {
-		type = DSI_CMD_SET_MI_LHBM_HLPM_WHITE_1000NIT;
-		dbv = mi->doze_active == DSI_PANEL_MI_DOZE_HBM ?
-				mi->doze_hbm_dbv : mi->doze_lbm_dbv;
-	} else {
-		type = DSI_CMD_SET_MI_LHBM_NORMAL_WHITE_1000NIT;
-		dbv = dsi_panel_mi_normal_dbv(panel);
+	switch (nits) {
+	case 1000:
+		type = doze ? DSI_CMD_SET_MI_LHBM_HLPM_WHITE_1000NIT :
+				DSI_CMD_SET_MI_LHBM_NORMAL_WHITE_1000NIT;
+		dbv = doze ? (mi->doze_active == DSI_PANEL_MI_DOZE_HBM ?
+				mi->doze_hbm_dbv : mi->doze_lbm_dbv) :
+				dsi_panel_mi_normal_dbv(panel);
+		break;
+	case 110:
+		type = doze ? DSI_CMD_SET_MI_LHBM_HLPM_WHITE_110NIT :
+				DSI_CMD_SET_MI_LHBM_NORMAL_WHITE_110NIT;
+		dbv = doze ? (mi->doze_active == DSI_PANEL_MI_DOZE_HBM ?
+				mi->doze_hbm_dbv : mi->doze_lbm_dbv) :
+				dsi_panel_mi_normal_dbv(panel);
+		break;
+	case 500:
+		type = DSI_CMD_SET_MI_LHBM_NORMAL_GREEN_500NIT;
+		dbv = mi->last_bl_lvl;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	set = &panel->cur_mode->priv_info->cmd_sets[type];
+	if (!set->count) {
+		DSI_INFO("[%s] local hbm command %d is not defined\n",
+				panel->name, type);
+		return -EOPNOTSUPP;
 	}
 
 	dsi_panel_mi_update_param(panel, type, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
 			dbv);
 
 	if (mi->lhbm_alpha) {
-		if (type == DSI_CMD_SET_MI_LHBM_HLPM_WHITE_1000NIT &&
-		    mi->lhbm_alpha_hlpm)
-			alpha = dbv < mi->lhbm_alpha_hlpm_size ?
-					mi->lhbm_alpha_hlpm[dbv] :
-					mi->lhbm_alpha_hlpm[mi->lhbm_alpha_hlpm_size - 1];
+		if (dsi_panel_mi_lhbm_is_hlpm(type) && mi->lhbm_alpha_hlpm) {
+			table = mi->lhbm_alpha_hlpm;
+			alpha_size = mi->lhbm_alpha_hlpm_size;
+		} else {
+			table = mi->lhbm_alpha;
+			alpha_size = mi->lhbm_alpha_size;
+		}
+		if (dbv < alpha_size)
+			alpha = table[dbv];
+		else if (table == mi->lhbm_alpha)
+			alpha = mi->lhbm_alpha_max;
 		else
-			alpha = dbv < mi->lhbm_alpha_size ? mi->lhbm_alpha[dbv] :
-					mi->lhbm_alpha_max;
+			alpha = table[alpha_size - 1];
 		alpha |= mi->lhbm_alpha_or;
 
 		if (mi->lhbm_alpha_reg)
@@ -765,8 +903,11 @@ static int dsi_panel_mi_lhbm_on(struct dsi_panel *panel)
 			dsi_panel_mi_update_param(panel, type, 0x87, alpha);
 	}
 
+	block = dsi_panel_mi_lhbm_block(type);
+
 	if (mi->lhbm_d1)
-		dsi_panel_mi_update_cmd_set(panel, type, 0xd1, mi->lhbm_rgb, 6);
+		dsi_panel_mi_update_cmd_set(panel, type, 0xd1,
+				&mi->lhbm_rgb[block], 6);
 
 	if (mi->lhbm_df_min)
 		dsi_panel_mi_update_param(panel, type, 0xdf,
@@ -776,12 +917,16 @@ static int dsi_panel_mi_lhbm_on(struct dsi_panel *panel)
 		dsi_panel_mi_update_param(panel, type, 0xb2,
 				max(dbv, mi->lhbm_b2_min));
 
-	if (mi->lhbm_white_valid)
-		dsi_panel_mi_update_cmd_set(panel, type, 0xd0, mi->lhbm_white,
-				sizeof(mi->lhbm_white));
+	if (nits == 110 && mi->lhbm_white_110_valid)
+		dsi_panel_mi_update_cmd_set(panel, type, 0xd0,
+				mi->lhbm_white_110,
+				sizeof(mi->lhbm_white_110));
+	else if (nits == 1000 && mi->lhbm_white_valid)
+		dsi_panel_mi_update_cmd_set(panel, type, 0xd0,
+				mi->lhbm_white, sizeof(mi->lhbm_white));
 
 	if (mi->lhbm_63_c5)
-		dsi_panel_mi_lhbm_63_c5(panel, type, dbv);
+		dsi_panel_mi_lhbm_63_c5(panel, type, dbv, block);
 
 	rc = dsi_panel_tx_cmd_set(panel, type);
 	if (rc)
@@ -805,15 +950,23 @@ static int dsi_panel_mi_lhbm_off(struct dsi_panel *panel)
 		doze = dsi_panel_mi_doze_target(mi);
 
 	if (doze != DSI_PANEL_MI_DOZE_OFF) {
-		rc = dsi_panel_tx_cmd_set(panel, doze == DSI_PANEL_MI_DOZE_HBM ?
+		enum dsi_cmd_set_type type =
+				doze == DSI_PANEL_MI_DOZE_HBM ?
 				DSI_CMD_SET_MI_LHBM_OFF_TO_HLPM :
-				DSI_CMD_SET_MI_LHBM_OFF_TO_LLPM);
+				DSI_CMD_SET_MI_LHBM_OFF_TO_LLPM;
+
+		if (!panel->cur_mode->priv_info->cmd_sets[type].count)
+			return -EOPNOTSUPP;
+		rc = dsi_panel_tx_cmd_set(panel, type);
 		if (!rc)
 			mi->doze_active = doze;
 		return rc;
 	}
 
 	if (mi->hbm_reg53 && mi->last_bl_lvl > normal_max) {
+		if (!panel->cur_mode->priv_info->
+				cmd_sets[DSI_CMD_SET_MI_LHBM_OFF_TO_HBM].count)
+			return -EOPNOTSUPP;
 		dsi_panel_mi_update_param(panel, DSI_CMD_SET_MI_LHBM_OFF_TO_HBM,
 				MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
 				mi->last_bl_lvl - normal_max - 1);
@@ -822,6 +975,10 @@ static int dsi_panel_mi_lhbm_off(struct dsi_panel *panel)
 			mi->hbm_active = true;
 		return rc;
 	}
+
+	if (!panel->cur_mode->priv_info->
+			cmd_sets[DSI_CMD_SET_MI_LHBM_OFF_TO_NORMAL].count)
+		return -EOPNOTSUPP;
 
 	dsi_panel_mi_update_param(panel, DSI_CMD_SET_MI_LHBM_OFF_TO_NORMAL,
 			MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
@@ -856,7 +1013,7 @@ int dsi_panel_mi_set_lhbm(struct dsi_panel *panel, u32 nits)
 	if (nits == mi->lhbm_nits)
 		return 0;
 
-	rc = nits ? dsi_panel_mi_lhbm_on(panel) :
+	rc = nits ? dsi_panel_mi_lhbm_on(panel, nits) :
 			dsi_panel_mi_lhbm_off(panel);
 	if (rc) {
 		DSI_ERR("[%s] failed to set local hbm %u, rc=%d\n",

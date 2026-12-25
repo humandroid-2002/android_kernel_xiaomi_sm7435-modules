@@ -560,9 +560,89 @@ static void fts_fod_set_reg(int value)
 		FTS_INFO("set fod mode to %x successfully", fod_val);
 }
 
+static bool fts_fod_should_enable(struct fts_ts_data *ts_data)
+{
+	if (ts_data->gesture_status & GESTURE_FOD_EN)
+		return true;
+	if (ts_data->stock_fod_longpress_status > 0)
+		return true;
+	if (ts_data->stock_aod_status > 0)
+		return true;
+	return ts_data->fod_status != -1 && ts_data->fod_status != 100;
+}
+
+static bool fts_is_in_fodarea(struct fts_ts_data *ts_data, int x, int y)
+{
+	int x_min = ts_data->pdata->x_max * FTS_FOD_AREA_LEFT /
+		    FTS_FOD_AREA_DISPLAY_WIDTH;
+	int x_max = ts_data->pdata->x_max * FTS_FOD_AREA_RIGHT /
+		    FTS_FOD_AREA_DISPLAY_WIDTH;
+	int y_min = ts_data->pdata->y_max * FTS_FOD_AREA_TOP /
+		    FTS_FOD_AREA_DISPLAY_HEIGHT;
+	int y_max = ts_data->pdata->y_max * FTS_FOD_AREA_BOTTOM /
+		    FTS_FOD_AREA_DISPLAY_HEIGHT;
+
+	return x >= x_min && x <= x_max && y >= y_min && y <= y_max;
+}
+
+static void fts_clear_fod_press(struct fts_ts_data *ts_data)
+{
+	if (!ts_data->fod_pressed)
+		return;
+
+	ts_data->fod_pressed = false;
+	notify_oneshot_sensor(ONESHOT_SENSOR_FOD_PRESS, 0);
+}
+
+static void fts_update_fod_press(struct fts_ts_data *ts_data,
+				 struct ts_event *event)
+{
+	if (ts_data->suspended)
+		return;
+
+	if (!fts_fod_should_enable(ts_data)) {
+		fts_clear_fod_press(ts_data);
+		return;
+	}
+
+	if (ts_data->fod_pressed) {
+		if (event->id != ts_data->fod_press_id)
+			return;
+		if (EVENT_UP(event->flag) ||
+		    !fts_is_in_fodarea(ts_data, event->x, event->y))
+			fts_clear_fod_press(ts_data);
+		return;
+	}
+
+	if (event->flag == FTS_TOUCH_DOWN &&
+	    fts_is_in_fodarea(ts_data, event->x, event->y)) {
+		ts_data->fod_pressed = true;
+		ts_data->fod_press_id = event->id;
+		notify_oneshot_sensor(ONESHOT_SENSOR_FOD_PRESS, 1);
+	}
+}
+
+u8 fts_get_enabled_gestures(struct fts_ts_data *ts_data)
+{
+	u8 gestures = ts_data->gesture_status | ts_data->stock_gesture_status;
+
+	if (ts_data->stock_nonui_status)
+		return gestures & ts_data->gesture_status;
+
+	if (ts_data->stock_aod_status > 0 ||
+	    ts_data->stock_fod_icon_status > 0)
+		gestures |= GESTURE_SINGLETAP_EN;
+
+	if (ts_data->stock_fod_longpress_status > 0 ||
+	    (ts_data->fod_status > 0 && ts_data->fod_status != 100))
+		gestures |= GESTURE_FOD_EN;
+
+	return gestures;
+}
+
 static int fts_fod_recovery(struct fts_ts_data *ts_data)
 {
-	fts_fod_set_reg(true);
+	fts_fod_set_reg(fts_fod_should_enable(ts_data));
 	return 0;
 }
 
@@ -624,6 +704,7 @@ void fts_release_all_finger(void)
 
 	ts_data->touch_points = 0;
 	ts_data->key_state = 0;
+	fts_clear_fod_press(ts_data);
 	mutex_unlock(&ts_data->report_mutex);
 }
 
@@ -728,6 +809,7 @@ static int fts_input_report_b(struct fts_ts_data *ts_data,
 			if (ts_data->log_level >= 1)
 				FTS_DEBUG("[B]P%d UP!", events[i].id);
 		}
+		fts_update_fod_press(ts_data, &events[i]);
 	}
 
 	if (unlikely(touch_point_pre ^ touch_down_point_cur)) {
@@ -743,13 +825,17 @@ static int fts_input_report_b(struct fts_ts_data *ts_data,
 		}
 	}
 
+	if (ts_data->fod_pressed &&
+	    !(touch_down_point_cur & (1 << ts_data->fod_press_id)))
+		fts_clear_fod_press(ts_data);
+
 	if (touch_down_point_cur)
 		input_report_key(input_dev, BTN_TOUCH, 1);
 	else if (touch_event_coordinate || ts_data->touch_points) {
 		if (ts_data->touch_points && (ts_data->log_level >= 1))
 			FTS_DEBUG("[B]Points All Up!");
 		input_report_key(input_dev, BTN_TOUCH, 0);
-		notify_oneshot_sensor(ONESHOT_SENSOR_FOD_PRESS, 0);
+		fts_clear_fod_press(ts_data);
 	}
 
 	ts_data->touch_points = touch_down_point_cur;
@@ -2081,9 +2167,7 @@ static int fts_ts_suspend(struct device *dev)
 	}
 #endif
 
-	if ((ts_data->fod_status != -1 && ts_data->fod_status != 100)) {
-		fts_fod_set_reg(true);
-	}
+	fts_fod_set_reg(fts_fod_should_enable(ts_data));
 
 	if (ts_data->gesture_support) {
 		fts_gesture_suspend(ts_data);
@@ -2170,7 +2254,7 @@ static int fts_ts_resume(struct device *dev)
 		ts_data->pocket_mode = DISABLE;
 	}
 
-	notify_oneshot_sensor(ONESHOT_SENSOR_FOD_PRESS, 0);
+	fts_clear_fod_press(ts_data);
 
 	FTS_FUNC_EXIT();
 	return 0;
@@ -2406,42 +2490,115 @@ static void fts_update_gesture_state(struct fts_ts_data *ts_data, int bit, bool 
 	mutex_unlock(&ts_data->input_dev->mutex);
 }
 
+static void fts_update_stock_gesture_state(struct fts_ts_data *ts_data, int bit,
+					   bool enable)
+{
+	mutex_lock(&ts_data->input_dev->mutex);
+	if (enable)
+		ts_data->stock_gesture_status |= 1 << bit;
+	else
+		ts_data->stock_gesture_status &= ~(1 << bit);
+	FTS_INFO("stock gesture state:0x%02X", ts_data->stock_gesture_status);
+	mutex_unlock(&ts_data->input_dev->mutex);
+}
+
 static int fts_get_mode_value(void *private, enum touch_mode mode)
 {
 	struct fts_ts_data *fts_data = private;
 
-    switch (mode) {
-    case TOUCH_MODE_DOUBLETAP_GESTURE:
-        return (fts_data->gesture_status & GESTURE_DOUBLETAP_EN) ? 1 : 0;
-    case TOUCH_MODE_SINGLETAP_GESTURE:
-        return (fts_data->gesture_status & GESTURE_SINGLETAP_EN) ? 1 : 0;
-    case TOUCH_MODE_FOD_PRESS_GESTURE:
-        return (fts_data->gesture_status & GESTURE_FOD_EN) ? 1 : 0;
-    default:
-        return -EINVAL;
-    }
+	switch (mode) {
+	case TOUCH_MODE_DOUBLETAP_GESTURE:
+		return (fts_data->gesture_status & GESTURE_DOUBLETAP_EN) ? 1 : 0;
+	case TOUCH_MODE_SINGLETAP_GESTURE:
+		return (fts_data->gesture_status & GESTURE_SINGLETAP_EN) ? 1 : 0;
+	case TOUCH_MODE_FOD_PRESS_GESTURE:
+		return (fts_data->gesture_status & GESTURE_FOD_EN) ? 1 : 0;
+	case TOUCH_MODE_REPORT_RATE:
+		return fts_data->report_rate;
+	default:
+		return -EINVAL;
+	}
 }
 
 static int fts_set_cur_value(void *private, enum touch_mode mode, int value)
 {
 	struct fts_ts_data *fts_data = private;
+	bool fod_before;
+	bool fod_after;
 
 	FTS_INFO("set mode: %d, value: %d", mode, value);
+	fod_before = fts_fod_should_enable(fts_data);
 	switch (mode) {
 	case TOUCH_MODE_DOUBLETAP_GESTURE:
-		fts_update_gesture_state(fts_data, GESTURE_DOUBLETAP, value != 0 ? true : false);
+		fts_update_gesture_state(fts_data, GESTURE_DOUBLETAP, value != 0);
 		break;
 	case TOUCH_MODE_SINGLETAP_GESTURE:
-		fts_update_gesture_state(fts_data, GESTURE_SINGLETAP, value != 0 ? true : false);
+		fts_update_gesture_state(fts_data, GESTURE_SINGLETAP, value != 0);
 		break;
 	case TOUCH_MODE_FOD_PRESS_GESTURE:
-		fts_update_gesture_state(fts_data, GESTURE_FOD, value != 0 ? true : false);
+		fts_update_gesture_state(fts_data, GESTURE_FOD, value != 0);
+		break;
+	case TOUCH_MODE_REPORT_RATE:
+		fts_data->report_rate = value;
 		break;
 	default:
 		FTS_ERROR("handler got mode %d with value %d, not implemented",
 			 mode, value);
 		return -EINVAL;
 	}
+
+	fod_after = fts_fod_should_enable(fts_data);
+	if (mode == TOUCH_MODE_FOD_PRESS_GESTURE && fts_data->suspended &&
+	    fod_before != fod_after)
+		fts_fod_set_reg(fod_after);
+
+	return 0;
+}
+
+static int fts_set_legacy_mode(void *private, int mode, int value)
+{
+	struct fts_ts_data *fts_data = private;
+	bool fod_before;
+	bool fod_after;
+
+	FTS_INFO("set legacy mode: %d, value: %d", mode, value);
+	fod_before = fts_fod_should_enable(fts_data);
+	switch (mode) {
+	case XIAOMI_TOUCH_MODE_FOD_ENABLE:
+		fts_data->fod_status = value;
+		fts_data->pdata->fod_status = value;
+		break;
+	case XIAOMI_TOUCH_MODE_AOD_ENABLE:
+		fts_data->stock_aod_status = value;
+		break;
+	case XIAOMI_TOUCH_MODE_FOD_ICON_ENABLE:
+		fts_data->stock_fod_icon_status = value;
+		break;
+	case XIAOMI_TOUCH_MODE_NONUI:
+		fts_data->stock_nonui_status = value;
+		break;
+	case XIAOMI_TOUCH_MODE_REPORT_RATE:
+		fts_data->report_rate = value;
+		break;
+	case XIAOMI_TOUCH_MODE_DOUBLETAP:
+		fts_update_stock_gesture_state(fts_data, GESTURE_DOUBLETAP,
+					       value != 0);
+		break;
+	case XIAOMI_TOUCH_MODE_SINGLETAP:
+		fts_update_stock_gesture_state(fts_data, GESTURE_SINGLETAP,
+					       value != 0);
+		break;
+	case XIAOMI_TOUCH_MODE_FOD_LONGPRESS:
+		fts_data->stock_fod_longpress_status = value;
+		break;
+	default:
+		break;
+	}
+
+	fod_after = fts_fod_should_enable(fts_data);
+	if (fts_data->suspended && fod_before != fod_after)
+		fts_fod_set_reg(fod_after);
+
 	return 0;
 }
 
@@ -2451,11 +2608,20 @@ static void fts_init_xiaomi_touchfeature(struct fts_ts_data *ts_data)
 
 	ts_data->xiaomi_touch.set_mode_value = fts_set_cur_value;
 	ts_data->xiaomi_touch.get_mode_value = fts_get_mode_value;
+	ts_data->xiaomi_touch.set_legacy_mode = fts_set_legacy_mode;
 	ts_data->xiaomi_touch.private = ts_data;
 	FTS_INFO("touchfeature value init done");
 
 	ts_data->gesture_support = 1;
+	ts_data->fod_status = -1;
 	ts_data->pdata->fod_status = -1;
+	ts_data->gesture_status = 0;
+	ts_data->stock_gesture_status = 0;
+	ts_data->report_rate = 0;
+	ts_data->stock_aod_status = 0;
+	ts_data->stock_fod_icon_status = 0;
+	ts_data->stock_nonui_status = 0;
+	ts_data->stock_fod_longpress_status = 0;
 
 	register_xiaomi_touch_client(TOUCH_ID_PRIMARY, &ts_data->xiaomi_touch);
 }

@@ -12,6 +12,7 @@
 
 #include <linux/fs.h>
 #include <linux/device.h>
+#include <linux/limits.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -23,6 +24,35 @@ struct class *touch_class;
 struct device *touch_dev;
 
 static struct xiaomi_touch_interface *interfaces[TOUCH_ID_NUM];
+
+#define XIAOMI_TOUCH_LEGACY_SET_CUR_VALUE 0x5400
+#define XIAOMI_TOUCH_LEGACY_GET_CUR_VALUE 0x5401
+#define XIAOMI_TOUCH_LEGACY_GET_DEF_VALUE 0x5402
+#define XIAOMI_TOUCH_LEGACY_GET_MIN_VALUE 0x5403
+#define XIAOMI_TOUCH_LEGACY_GET_MAX_VALUE 0x5404
+#define XIAOMI_TOUCH_LEGACY_GET_MODE_VALUE 0x5405
+#define XIAOMI_TOUCH_LEGACY_RESET_MODE 0x5406
+#define XIAOMI_TOUCH_LEGACY_SET_LONG_VALUE 0x5407
+
+#define XIAOMI_TOUCH_LEGACY_MAX_VALUES 253
+
+enum xiaomi_touch_legacy_value_type {
+	XIAOMI_TOUCH_LEGACY_VALUE_CUR,
+	XIAOMI_TOUCH_LEGACY_VALUE_DEF,
+	XIAOMI_TOUCH_LEGACY_VALUE_MIN,
+	XIAOMI_TOUCH_LEGACY_VALUE_MAX,
+};
+
+struct xiaomi_touch_legacy_mode_state {
+	int cur;
+	int def;
+	int min;
+	int max;
+};
+
+static struct xiaomi_touch_legacy_mode_state
+	legacy_modes[TOUCH_ID_NUM][XIAOMI_TOUCH_LEGACY_MODE_MAX];
+static DEFINE_MUTEX(legacy_modes_lock);
 
 static struct workqueue_struct *register_panel_wq;
 static struct delayed_work register_panel_work;
@@ -99,6 +129,291 @@ static enum touch_id active_touch_id = TOUCH_ID_PRIMARY;
  */
 static atomic_t pocket_disable_gestures = ATOMIC_INIT(0);
 
+static void xiaomi_touch_legacy_mode_defaults(
+	int mode, struct xiaomi_touch_legacy_mode_state *state)
+{
+	state->def = 0;
+	state->min = 0;
+	state->max = INT_MAX;
+
+	switch (mode) {
+	case XIAOMI_TOUCH_MODE_GAME:
+	case XIAOMI_TOUCH_MODE_ACTIVE:
+	case XIAOMI_TOUCH_MODE_AOD_ENABLE:
+	case XIAOMI_TOUCH_MODE_FOD_ICON_ENABLE:
+	case XIAOMI_TOUCH_MODE_NONUI:
+	case XIAOMI_TOUCH_MODE_POWER_STATUS:
+	case XIAOMI_TOUCH_MODE_FOD_LONGPRESS:
+	case XIAOMI_TOUCH_MODE_SINGLETAP:
+	case 25:
+		state->max = 1;
+		break;
+	case XIAOMI_TOUCH_MODE_UP_THRESHOLD:
+		state->def = 3;
+		state->max = 4;
+		break;
+	case XIAOMI_TOUCH_MODE_TOLERANCE:
+	case XIAOMI_TOUCH_MODE_AIM_SENSITIVITY:
+	case XIAOMI_TOUCH_MODE_TAP_STABILITY:
+		state->def = 2;
+		state->max = 4;
+		break;
+	case XIAOMI_TOUCH_MODE_EXPERT:
+		state->def = 1;
+		state->min = 1;
+		state->max = XIAOMI_TOUCH_LEGACY_MAX_VALUES;
+		break;
+	case XIAOMI_TOUCH_MODE_EDGE_FILTER:
+		state->def = 2;
+		state->max = 3;
+		break;
+	case XIAOMI_TOUCH_MODE_PANEL_ORIENTATION:
+	case XIAOMI_TOUCH_MODE_REPORT_RATE:
+	case XIAOMI_TOUCH_MODE_DEBUG_LEVEL:
+		state->max = 3;
+		break;
+	case XIAOMI_TOUCH_MODE_FOD_ENABLE:
+		state->def = -1;
+		state->min = -1;
+		state->max = 100;
+		break;
+	default:
+		break;
+	}
+
+	state->cur = state->def;
+}
+
+static void xiaomi_touch_legacy_init(void)
+{
+	int touch_id, mode;
+
+	for (touch_id = 0; touch_id < TOUCH_ID_NUM; touch_id++) {
+		for (mode = 0; mode < XIAOMI_TOUCH_LEGACY_MODE_MAX; mode++)
+			xiaomi_touch_legacy_mode_defaults(
+				mode, &legacy_modes[touch_id][mode]);
+	}
+}
+
+static int xiaomi_touch_legacy_valid(int touch_id, int mode)
+{
+	return touch_id >= 0 && touch_id < TOUCH_ID_NUM && mode >= 0 &&
+	       mode < XIAOMI_TOUCH_LEGACY_MODE_MAX;
+}
+
+static int xiaomi_touch_legacy_mode_known(int mode)
+{
+	return (mode >= 0 && mode < XIAOMI_TOUCH_MODE_NUM) || mode == 25;
+}
+
+static int xiaomi_touch_legacy_apply(int touch_id, int mode, int value)
+{
+	struct xiaomi_touch_interface *interface;
+
+	if (mode == XIAOMI_TOUCH_MODE_NONUI)
+		atomic_set(&pocket_disable_gestures, value != 0);
+
+	interface = interfaces[touch_id];
+	if (interface && interface->set_legacy_mode)
+		return interface->set_legacy_mode(interface->private, mode,
+						  value);
+
+	return 0;
+}
+
+static int xiaomi_touch_legacy_set(int touch_id, int mode, int value)
+{
+	struct xiaomi_touch_legacy_mode_state *state;
+
+	if (!xiaomi_touch_legacy_valid(touch_id, mode))
+		return -EINVAL;
+
+	mutex_lock(&legacy_modes_lock);
+	state = &legacy_modes[touch_id][mode];
+	if (xiaomi_touch_legacy_mode_known(mode) &&
+	    mode != XIAOMI_TOUCH_MODE_FOD_ENABLE) {
+		if (value < state->min)
+			value = state->min;
+		else if (value > state->max)
+			value = state->max;
+	}
+	state->cur = value;
+	mutex_unlock(&legacy_modes_lock);
+
+	return xiaomi_touch_legacy_apply(touch_id, mode, value);
+}
+
+static int xiaomi_touch_legacy_get(int touch_id, int mode,
+				   enum xiaomi_touch_legacy_value_type type,
+				   int *value)
+{
+	struct xiaomi_touch_legacy_mode_state *state;
+
+	if (!xiaomi_touch_legacy_valid(touch_id, mode))
+		return -EINVAL;
+
+	mutex_lock(&legacy_modes_lock);
+	state = &legacy_modes[touch_id][mode];
+	switch (type) {
+	case XIAOMI_TOUCH_LEGACY_VALUE_CUR:
+		*value = state->cur;
+		break;
+	case XIAOMI_TOUCH_LEGACY_VALUE_DEF:
+		*value = state->def;
+		break;
+	case XIAOMI_TOUCH_LEGACY_VALUE_MIN:
+		*value = state->min;
+		break;
+	case XIAOMI_TOUCH_LEGACY_VALUE_MAX:
+		*value = state->max;
+		break;
+	default:
+		mutex_unlock(&legacy_modes_lock);
+		return -EINVAL;
+	}
+	mutex_unlock(&legacy_modes_lock);
+
+	return 0;
+}
+
+static int xiaomi_touch_legacy_snapshot(
+	int touch_id, int mode, struct xiaomi_touch_legacy_mode_state *state)
+{
+	if (!xiaomi_touch_legacy_valid(touch_id, mode))
+		return -EINVAL;
+
+	mutex_lock(&legacy_modes_lock);
+	*state = legacy_modes[touch_id][mode];
+	mutex_unlock(&legacy_modes_lock);
+
+	return 0;
+}
+
+static int xiaomi_touch_legacy_reset_mode(int touch_id, int mode)
+{
+	struct xiaomi_touch_legacy_mode_state state;
+	int reset_mode;
+	int ret;
+
+	if (touch_id < 0 || touch_id >= TOUCH_ID_NUM)
+		return -EINVAL;
+
+	if (mode == 0) {
+		for (reset_mode = 0; reset_mode < XIAOMI_TOUCH_MODE_NUM;
+		     reset_mode++) {
+			xiaomi_touch_legacy_mode_defaults(reset_mode, &state);
+			ret = xiaomi_touch_legacy_set(touch_id, reset_mode,
+						      state.def);
+			if (ret)
+				return ret;
+		}
+		xiaomi_touch_legacy_mode_defaults(25, &state);
+		return xiaomi_touch_legacy_set(touch_id, 25, state.def);
+	}
+
+	if (!xiaomi_touch_legacy_mode_known(mode))
+		return -EINVAL;
+
+	xiaomi_touch_legacy_mode_defaults(mode, &state);
+	return xiaomi_touch_legacy_set(touch_id, mode, state.def);
+}
+
+static long xiaomi_touch_legacy_ioctl(unsigned int cmd, unsigned long arg)
+{
+	struct xiaomi_touch_legacy_mode_state state;
+	int request[3];
+	int values[4];
+	int touch_id, mode, value;
+	int ret;
+
+	switch (cmd) {
+	case XIAOMI_TOUCH_LEGACY_SET_CUR_VALUE:
+		if (copy_from_user(request, (int __user *)arg,
+				   sizeof(request)))
+			return -EFAULT;
+		return xiaomi_touch_legacy_set(request[0], request[1],
+					       request[2]);
+	case XIAOMI_TOUCH_LEGACY_GET_CUR_VALUE:
+	case XIAOMI_TOUCH_LEGACY_GET_DEF_VALUE:
+	case XIAOMI_TOUCH_LEGACY_GET_MIN_VALUE:
+	case XIAOMI_TOUCH_LEGACY_GET_MAX_VALUE:
+		if (copy_from_user(request, (int __user *)arg,
+				   sizeof(request[0]) + sizeof(request[1])))
+			return -EFAULT;
+		touch_id = request[0];
+		mode = request[1];
+		switch (cmd) {
+		case XIAOMI_TOUCH_LEGACY_GET_CUR_VALUE:
+			ret = xiaomi_touch_legacy_get(
+				touch_id, mode, XIAOMI_TOUCH_LEGACY_VALUE_CUR,
+				&value);
+			break;
+		case XIAOMI_TOUCH_LEGACY_GET_DEF_VALUE:
+			ret = xiaomi_touch_legacy_get(
+				touch_id, mode, XIAOMI_TOUCH_LEGACY_VALUE_DEF,
+				&value);
+			break;
+		case XIAOMI_TOUCH_LEGACY_GET_MIN_VALUE:
+			ret = xiaomi_touch_legacy_get(
+				touch_id, mode, XIAOMI_TOUCH_LEGACY_VALUE_MIN,
+				&value);
+			break;
+		default:
+			ret = xiaomi_touch_legacy_get(
+				touch_id, mode, XIAOMI_TOUCH_LEGACY_VALUE_MAX,
+				&value);
+			break;
+		}
+		if (ret)
+			return ret;
+		if (put_user(value, (int __user *)arg))
+			return -EFAULT;
+		return 0;
+	case XIAOMI_TOUCH_LEGACY_GET_MODE_VALUE:
+		if (copy_from_user(request, (int __user *)arg,
+				   sizeof(request[0]) + sizeof(request[1])))
+			return -EFAULT;
+		if (xiaomi_touch_legacy_snapshot(request[0], request[1],
+						 &state))
+			return -EINVAL;
+		values[0] = state.cur;
+		values[1] = state.def;
+		values[2] = state.min;
+		values[3] = state.max;
+		if (copy_to_user((int __user *)arg, values, sizeof(values)))
+			return -EFAULT;
+		return 0;
+	case XIAOMI_TOUCH_LEGACY_RESET_MODE:
+		if (copy_from_user(request, (int __user *)arg,
+				   sizeof(request[0]) + sizeof(request[1])))
+			return -EFAULT;
+		ret = xiaomi_touch_legacy_reset_mode(request[0], request[1]);
+		if (ret)
+			return ret;
+		if (put_user(0, (int __user *)arg))
+			return -EFAULT;
+		return 0;
+	case XIAOMI_TOUCH_LEGACY_SET_LONG_VALUE:
+		if (copy_from_user(request, (int __user *)arg,
+				   sizeof(request)))
+			return -EFAULT;
+		touch_id = request[0];
+		mode = request[1];
+		if (!xiaomi_touch_legacy_valid(touch_id, mode) ||
+		    request[2] < 0 ||
+		    request[2] > XIAOMI_TOUCH_LEGACY_MAX_VALUES)
+			return -EINVAL;
+		if (request[2] != 1)
+			return 0;
+		if (copy_from_user(&value, (int __user *)arg + 3,
+				   sizeof(value)))
+			return -EFAULT;
+		return xiaomi_touch_legacy_set(touch_id, mode, value);
+	default:
+		return -EINVAL;
+	}
+}
+
 struct touch_mode_attribute {
 	struct device_attribute dev_attr;
 	enum touch_mode touch_mode;
@@ -138,7 +453,8 @@ int notify_oneshot_sensor(enum oneshot_sensor_type sensor_type, int value)
 	if (atomic_read(&pocket_disable_gestures)) {
 		pr_info("gesture of type %d with value %d ignored due to pocket/nonui mode\n",
 			sensor_type, value);
-	} else if (!atomic_read(&suspended)) {
+	} else if (!atomic_read(&suspended) &&
+		   sensor_type != ONESHOT_SENSOR_FOD_PRESS) {
 		pr_info("gesture of type %d with value %d ignored because touch"
 			"screen is in resume state\n",
 			sensor_type, value);
@@ -453,17 +769,21 @@ static long xiaomi_touch_dev_ioctl(struct file *file, unsigned int cmd,
 	struct touch_mode_request request;
 	int retval = 0;
 
+	if (cmd >= XIAOMI_TOUCH_LEGACY_SET_CUR_VALUE &&
+	    cmd <= XIAOMI_TOUCH_LEGACY_SET_LONG_VALUE)
+		return xiaomi_touch_legacy_ioctl(cmd, arg);
+
 	if (copy_from_user(&request, (int __user *)arg, sizeof(request)))
 		return -EFAULT;
 
-	pr_debug("cmd: %d, mode: %d, value: %d\n", _IOC_NR(cmd), request.mode,
+	pr_debug("cmd: %08x, mode: %d, value: %d\n", cmd, request.mode,
 		 request.value);
 
-	switch (_IOC_NR(cmd)) {
-	case TOUCH_MODE_SET:
+	switch (cmd) {
+	case TOUCH_IOC_SET_CUR_VALUE:
 		retval = touch_mode_set(request.mode, request.value);
 		break;
-	case TOUCH_MODE_GET:
+	case TOUCH_IOC_GET_CUR_VALUE:
 		request.value = touch_mode_get(request.mode);
 		if (request.value < 0)
 			retval = -EINVAL;
@@ -605,6 +925,7 @@ static int __init xiaomi_touch_init(void)
 	oneshot_sensor_map[ONESHOT_SENSOR_SINGLE_TAP] = &single_tap_sensor;
 	oneshot_sensor_map[ONESHOT_SENSOR_DOUBLE_TAP] = &double_tap_sensor;
 	oneshot_sensor_map[ONESHOT_SENSOR_FOD_PRESS] = &fod_press_sensor;
+	xiaomi_touch_legacy_init();
 
 	oneshot_sensor_enable_wq =
 		create_singlethread_workqueue("oneshot_sensor_enable_wq");

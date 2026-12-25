@@ -17,6 +17,7 @@
 #include <linux/file.h>
 #include "dsi_drm.h"
 #include "dsi_display.h"
+#include "dsi_display_feature.h"
 #include "sde_crtc.h"
 #include "sde_rm.h"
 #include "sde_vm.h"
@@ -2657,11 +2658,18 @@ static int sde_connector_init_debugfs(struct drm_connector *connector)
 
 static int sde_connector_late_register(struct drm_connector *connector)
 {
-	return sde_connector_init_debugfs(connector);
+	int rc;
+
+	rc = sde_connector_init_debugfs(connector);
+	if (rc)
+		return rc;
+
+	return dsi_display_feature_connector_register(connector);
 }
 
 static void sde_connector_early_unregister(struct drm_connector *connector)
 {
+	dsi_display_feature_connector_unregister(connector);
 	/* debugfs under connector->debugfs are deleted by drm_debugfs */
 }
 

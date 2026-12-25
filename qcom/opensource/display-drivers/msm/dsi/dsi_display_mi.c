@@ -8,11 +8,14 @@
 #include <linux/sysfs.h>
 
 #include "dsi_display.h"
+#include "dsi_display_feature.h"
 #include "dsi_display_mi.h"
 
-static void dsi_display_mi_set_fod_ui(struct dsi_display *display, bool fod_ui)
+static void dsi_display_mi_set_fod_ui_state(struct dsi_display *display,
+		u32 ui_state)
 {
 	struct dsi_display_mi *mi = &display->mi;
+	bool fod_ui = ui_state != LOCAL_HBM_UI_NONE;
 	bool changed;
 
 	mutex_lock(&mi->lock);
@@ -22,6 +25,17 @@ static void dsi_display_mi_set_fod_ui(struct dsi_display *display, bool fod_ui)
 
 	if (changed)
 		sysfs_notify(&display->pdev->dev.kobj, NULL, "fod_ui");
+
+	if (dsi_display_feature_get_disp_id(display) < MI_DISP_MAX)
+		dsi_display_feature_notify_state(
+			dsi_display_feature_get_disp_id(display),
+			MI_DISP_EVENT_FOD, ui_state);
+}
+
+static void dsi_display_mi_set_fod_ui(struct dsi_display *display, bool fod_ui)
+{
+	dsi_display_mi_set_fod_ui_state(display,
+			fod_ui ? LOCAL_HBM_UI_READY : LOCAL_HBM_UI_NONE);
 }
 
 static void dsi_display_mi_lhbm_work(struct kthread_work *work)
@@ -47,6 +61,13 @@ static void dsi_display_mi_lhbm_work(struct kthread_work *work)
 		dsi_display_mi_set_fod_ui(display, false);
 
 	mutex_lock(&panel->panel_lock);
+	mutex_lock(&mi->lock);
+	allowed = mi->allowed && mi->lhbm_target == target;
+	mutex_unlock(&mi->lock);
+	if (!allowed) {
+		mutex_unlock(&panel->panel_lock);
+		return;
+	}
 	rc = dsi_panel_mi_set_lhbm(panel, target);
 	if (panel->cur_mode)
 		fps = panel->cur_mode->timing.refresh_rate;
@@ -61,11 +82,13 @@ static void dsi_display_mi_lhbm_work(struct kthread_work *work)
 				USEC_PER_SEC / fps * frames + 10);
 
 	mutex_lock(&mi->lock);
-	target = mi->lhbm_target == target;
+	allowed = mi->allowed && mi->lhbm_target == target;
 	mutex_unlock(&mi->lock);
 
-	if (target)
-		dsi_display_mi_set_fod_ui(display, true);
+	if (allowed)
+		dsi_display_mi_set_fod_ui_state(display,
+				LOCAL_HBM_UI_READY |
+				(target == 110 ? FOD_LOW_BRIGHTNESS_CAPTURE : 0));
 }
 
 void dsi_display_mi_set_allowed(struct dsi_display *display, bool allowed)
@@ -77,6 +100,8 @@ void dsi_display_mi_set_allowed(struct dsi_display *display, bool allowed)
 
 	mutex_lock(&mi->lock);
 	mi->allowed = allowed;
+	if (!allowed)
+		mi->lhbm_target = 0;
 	mutex_unlock(&mi->lock);
 
 	if (allowed)
@@ -95,6 +120,7 @@ void dsi_display_mi_notify(struct dsi_display *display,
 		enum dsi_display_mi_state state, u32 value)
 {
 	struct dsi_display_mi *mi = &display->mi;
+	u32 disp_id = dsi_display_feature_get_disp_id(display);
 	bool changed;
 
 	mutex_lock(&mi->lock);
@@ -105,6 +131,18 @@ void dsi_display_mi_notify(struct dsi_display *display,
 	if (changed)
 		sysfs_notify(&display->pdev->dev.kobj, NULL,
 				dsi_display_mi_state_names[state]);
+
+	if (disp_id < MI_DISP_MAX) {
+		if (state == DSI_DISPLAY_MI_POWER)
+			dsi_display_feature_notify_state(disp_id,
+					MI_DISP_EVENT_POWER, value);
+		else if (state == DSI_DISPLAY_MI_FPS)
+			dsi_display_feature_notify_state(disp_id,
+					MI_DISP_EVENT_FPS, value);
+		else if (state == DSI_DISPLAY_MI_DBV)
+			dsi_display_feature_notify_state(disp_id,
+					MI_DISP_EVENT_BACKLIGHT, value);
+	}
 }
 
 static ssize_t dsi_display_mi_state_show(struct device *dev, char *buf,
@@ -170,7 +208,6 @@ static ssize_t local_hbm_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t count)
 {
 	struct dsi_display *display = dev_get_drvdata(dev);
-	struct dsi_display_mi *mi = &display->mi;
 	u32 nits;
 	int rc;
 
@@ -178,16 +215,8 @@ static ssize_t local_hbm_store(struct device *dev,
 	if (rc)
 		return rc;
 
-	if (nits && nits != 1000)
-		return -EINVAL;
-
-	mutex_lock(&mi->lock);
-	mi->lhbm_target = nits;
-	mutex_unlock(&mi->lock);
-
-	kthread_queue_work(mi->worker, &mi->lhbm_work);
-
-	return count;
+	rc = dsi_display_mi_set_lhbm_nits(display, nits);
+	return rc ? rc : count;
 }
 
 static ssize_t fod_ui_show(struct device *dev,
@@ -215,6 +244,30 @@ static struct attribute *dsi_display_mi_lhbm_attrs[] = {
 static const struct attribute_group dsi_display_mi_lhbm_group = {
 	.attrs = dsi_display_mi_lhbm_attrs,
 };
+
+int dsi_display_mi_set_lhbm_nits(struct dsi_display *display, u32 nits)
+{
+	struct dsi_display_mi *mi;
+
+	if (!display)
+		return -EINVAL;
+	mi = &display->mi;
+
+	if (nits && nits != 110 && nits != 500 && nits != 1000)
+		return -EINVAL;
+	if (!mi->worker) {
+		if (display->panel && display->panel->mi.lhbm)
+			return -ENODEV;
+		return 0;
+	}
+
+	mutex_lock(&mi->lock);
+	mi->lhbm_target = nits;
+	mutex_unlock(&mi->lock);
+
+	kthread_queue_work(mi->worker, &mi->lhbm_work);
+	return 0;
+}
 
 void dsi_display_mi_init(struct dsi_display *display)
 {

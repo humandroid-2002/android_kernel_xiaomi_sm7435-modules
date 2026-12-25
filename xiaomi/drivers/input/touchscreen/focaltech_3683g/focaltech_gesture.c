@@ -359,6 +359,7 @@ int fts_gesture_readdata(struct fts_ts_data *ts_data, u8 *touch_buf)
 	int index = 0;
 	u8 buf[FTS_GESTURE_DATA_LEN] = { 0 };
 	u8 gesture_en = 0xFF;
+	u8 gesture_mask;
 	struct input_dev *input_dev = ts_data->input_dev;
 	struct fts_gesture_st *gesture = &fts_gesture_data;
 
@@ -386,18 +387,19 @@ int fts_gesture_readdata(struct fts_ts_data *ts_data, u8 *touch_buf)
 	memset(gesture->coordinate_y, 0, FTS_GESTURE_POINTS_MAX * sizeof(u16));
 	gesture->gesture_id = buf[2];
 	gesture->point_num = buf[3];
+	gesture_mask = fts_get_enabled_gestures(ts_data);
 	if (gesture->gesture_id == GESTURE_DOUBLECLICK &&
-		!(ts_data->gesture_status & GESTURE_DOUBLETAP_EN)) {
+	    !(gesture_mask & GESTURE_DOUBLETAP_EN)) {
 		FTS_INFO("double click is not enabled!");
 		return 1;
 	}
 	if (gesture->gesture_id == GESTURE_CLICK &&
-		!(ts_data->gesture_status & GESTURE_SINGLETAP_EN)) {
+	    !(gesture_mask & GESTURE_SINGLETAP_EN)) {
 		FTS_INFO("single tap is not enabled!");
 		return 1;
 	}
 	if (gesture->gesture_id == GESTURE_FODPRESS &&
-		!(ts_data->gesture_status & GESTURE_FOD_EN)) {
+	    !(gesture_mask & GESTURE_FOD_EN)) {
 		FTS_INFO("fod press is not enabled!");
 		return 1;
 	}

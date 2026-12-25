@@ -151,6 +151,13 @@
 
 #define FTS_HI_RES_X_MAX 16
 
+#define FTS_FOD_AREA_LEFT 462
+#define FTS_FOD_AREA_TOP 2290
+#define FTS_FOD_AREA_RIGHT 756
+#define FTS_FOD_AREA_BOTTOM 2584
+#define FTS_FOD_AREA_DISPLAY_WIDTH 1220
+#define FTS_FOD_AREA_DISPLAY_HEIGHT 2712
+
 /* If need read customer info when probing, max:FTS_MAX_CUSTOMER_INFO */
 #define FTS_READ_CUSTOMER_INFO 0
 
@@ -310,7 +317,15 @@ struct fts_ts_data {
 	void *notifier_cookie;
 	struct mutex cmd_update_mutex;
 	int fod_status;
+	bool fod_pressed;
+	u8 fod_press_id;
 	u8 gesture_status;
+	int report_rate;
+	int stock_aod_status;
+	int stock_fod_icon_status;
+	int stock_nonui_status;
+	int stock_fod_longpress_status;
+	u8 stock_gesture_status;
 	struct xiaomi_touch_interface xiaomi_touch;
 };
 
@@ -431,6 +446,7 @@ int fts_ex_mode_init(struct fts_ts_data *ts_data);
 int fts_ex_mode_exit(struct fts_ts_data *ts_data);
 int fts_ex_mode_recovery(struct fts_ts_data *ts_data);
 int fts_input_report_buffer(struct fts_ts_data *ts_data, u8 *touch_buf);
+u8 fts_get_enabled_gestures(struct fts_ts_data *ts_data);
 int fts_input_read_data(struct fts_ts_data *ts_data, u8 addr, u8 *buf,
 			u32 size);
 
