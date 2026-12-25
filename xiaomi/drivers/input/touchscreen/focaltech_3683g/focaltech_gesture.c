@@ -267,8 +267,9 @@ static int fts_create_gesture_sysfs(struct device *dev)
 	return 0;
 }
 
-static void fts_gesture_report(struct input_dev *input_dev, int gesture_id)
+static void fts_gesture_report(struct fts_ts_data *ts_data, int gesture_id)
 {
+	struct input_dev *input_dev = ts_data->input_dev;
 	int gesture;
 
 	FTS_DEBUG("gesture_id:0x%x", gesture_id);
@@ -279,6 +280,12 @@ static void fts_gesture_report(struct input_dev *input_dev, int gesture_id)
 	if (gesture_id == GESTURE_DOUBLECLICK) {
         notify_oneshot_sensor(ONESHOT_SENSOR_DOUBLE_TAP, 1);
 		FTS_DEBUG("gesture double click");
+		if (ts_data->stock_gesture_status & GESTURE_DOUBLETAP_EN) {
+			input_report_key(input_dev, KEY_POWER, 1);
+			input_sync(input_dev);
+			input_report_key(input_dev, KEY_POWER, 0);
+			input_sync(input_dev);
+		}
     }
 	if (gesture_id == GESTURE_FODPRESS) {
         notify_oneshot_sensor(ONESHOT_SENSOR_FOD_PRESS, 1);
@@ -360,7 +367,6 @@ int fts_gesture_readdata(struct fts_ts_data *ts_data, u8 *touch_buf)
 	u8 buf[FTS_GESTURE_DATA_LEN] = { 0 };
 	u8 gesture_en = 0xFF;
 	u8 gesture_mask;
-	struct input_dev *input_dev = ts_data->input_dev;
 	struct fts_gesture_st *gesture = &fts_gesture_data;
 
 	ret = fts_read_reg(FTS_REG_GESTURE_EN, &gesture_en);
@@ -417,7 +423,7 @@ int fts_gesture_readdata(struct fts_ts_data *ts_data, u8 *touch_buf)
 	}
 
 	/* report gesture to OS */
-	fts_gesture_report(input_dev, gesture->gesture_id);
+	fts_gesture_report(ts_data, gesture->gesture_id);
 	return FTS_RETVAL_IGNORE_TOUCHES;
 }
 
