@@ -155,6 +155,9 @@
 /* Fastrpc attribute for no mapping of fd  */
 #define FASTRPC_ATTR_NOMAP (16)
 
+/* Legacy bridge marker for a map kept alive across invokes */
+#define FASTRPC_ATTR_LEGACY_KEEP_MAP (1U << 30)
+
 /* This flag is used to skip CPU mapping  */
 #define  FASTRPC_MAP_FD_NOMAP (16)
 
@@ -548,6 +551,7 @@ struct fastrpc_buf {
 	struct fastrpc_smmu *smmucb;
 	void *virt;
 	u32 type;
+	int fd;
 	u64 phys;
 	u64 size;
 	/* Lock for dma buf attachments */
@@ -555,6 +559,7 @@ struct fastrpc_buf {
 	struct list_head attachments;
 	uintptr_t raddr;
 	bool in_use;
+	bool scm_assign;
 	u32 domain_id;
 	/* time counter to trace buffer allocation latency */
 	struct timespec64 alloc_time;
@@ -727,6 +732,7 @@ struct fastrpc_invoke_ctx {
 	int tgid;
 	u32 sc;
 	u32 handle;
+	u32 kernel;
 	u32 *crc;
 	/* user hint of completion time in us */
 	u32 early_wake_time;
@@ -845,6 +851,7 @@ struct fastrpc_user {
 	int tgid_frpc;
 	/* PD type of remote subsystem process */
 	u32 pd_type;
+	u32 legacy_proc_flags;
 	/* total cached buffers */
 	u32 num_cached_buf;
 	/* total persistent headers */
@@ -858,6 +865,7 @@ struct fastrpc_user {
 	/* Flag to enable PM wake/relax voting for invoke */
 	u32 wake_enable;
 	bool is_secure_dev;
+	bool is_legacy;
 	/* If set, threads will poll for DSP response instead of glink wait */
 	bool poll_mode;
 	bool is_unsigned_pd;
@@ -888,6 +896,7 @@ struct fastrpc_user {
 	bool multi_session_support;
 	bool untrusted_process;
 	bool set_session_info;
+	bool init_notif;
 	/* Various states throughout process life cycle */
 	atomic_t state;
 	/* Flag to indicate notif thread exit requested */
@@ -954,4 +963,37 @@ void fastrpc_ssr_dspsignal_cancel_wait(struct fastrpc_user *fl);
 
 /* Function to clean all SMMU mappings associated with a fastrpc user obj */
 void fastrpc_free_user(struct fastrpc_user *fl);
+
+struct fastrpc_pool_ctx *fastrpc_session_alloc(struct fastrpc_user *fl, bool secure);
+struct fastrpc_user *fastrpc_open_user(struct fastrpc_channel_ctx *cctx, bool is_secure_dev);
+int fastrpc_internal_invoke_ex(struct fastrpc_user *fl, u32 kernel,
+			       struct fastrpc_enhanced_invoke *invoke,
+			       struct fastrpc_invoke_args *kargs);
+int fastrpc_release_user(struct fastrpc_user *fl, bool release_dsp);
+int fastrpc_legacy_init_create_process_impl(struct fastrpc_user *fl,
+					    struct fastrpc_init_create *initp);
+int fastrpc_legacy_create_persistent_headers(struct fastrpc_user *fl,
+					     u32 user_concurrency);
+int fastrpc_req_mmap_impl(struct fastrpc_user *fl, struct fastrpc_req_mmap *reqp);
+int fastrpc_legacy_req_mmap_impl(struct fastrpc_user *fl,
+				 struct fastrpc_req_mmap *reqp, u32 map_attrs);
+int fastrpc_req_munmap_impl(struct fastrpc_user *fl, struct fastrpc_req_munmap *reqp);
+int fastrpc_legacy_req_munmap_impl(struct fastrpc_user *fl, struct fastrpc_req_munmap *reqp);
+int fastrpc_req_mem_map_impl(struct fastrpc_user *fl, struct fastrpc_mem_map *reqp);
+int fastrpc_req_mem_unmap_impl(struct fastrpc_user *fl, struct fastrpc_mem_unmap *req);
+int fastrpc_legacy_req_mem_unmap_impl(struct fastrpc_user *fl, struct fastrpc_mem_unmap *req);
+int fastrpc_legacy_munmap_fd(struct fastrpc_user *fl, int fd, u64 va, u64 len);
+int fastrpc_internal_control(struct fastrpc_user *fl, struct fastrpc_internal_control *cp);
+int fastrpc_get_notif_response(struct fastrpc_internal_notif_rsp *notif, void *param,
+			       struct fastrpc_user *fl);
+int fastrpc_set_session_info(struct fastrpc_user *fl, struct fastrpc_internal_sessinfo *sessinfo);
+int fastrpc_invoke_dspsignal(struct fastrpc_user *fl, struct fastrpc_internal_dspsignal *fsig);
+int fastrpc_get_dsp_info_impl(struct fastrpc_user *fl, struct fastrpc_ioctl_capability *cap);
+struct fastrpc_channel_ctx *fastrpc_legacy_get_cctx(u32 domain, bool secure);
+void fastrpc_channel_ctx_put(struct fastrpc_channel_ctx *cctx);
+int fastrpc_legacy_init_attach(struct fastrpc_user *fl, bool sensors);
+int fastrpc_legacy_init_create(struct fastrpc_user *fl, struct fastrpc_init_create *init);
+int fastrpc_legacy_init_create_static(struct fastrpc_user *fl,
+				      struct fastrpc_init_create_static *init);
+
 #endif /* __FASTRPC_SHARED_H__ */

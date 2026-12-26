@@ -48,8 +48,9 @@ ccflags-y += -DDSP_TRACE_INCLUDE_PATH=$(DSP_ROOT)/dsp
 LINUXINCLUDE += -I$(DSP_ROOT)/include/linux
 LINUXINCLUDE += -I$(DSP_ROOT)/include/uapi
 
-frpc-adsprpc-y := dsp/fastrpc.o	\
+frpc-adsprpc-y := dsp/fastrpc.o \
 			 dsp/fastrpc_rpmsg.o \
+			 dsp/fastrpc_legacy.o
 
 cdsp-loader-y := dsp/cdsp-loader.o
 
