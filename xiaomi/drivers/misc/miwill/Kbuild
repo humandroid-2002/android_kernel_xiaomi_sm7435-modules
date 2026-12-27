@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0
+obj-m += miwill.o
+miwill-y := miwill_core.o miwill_netlink.o minet/minet_core.o
+ccflags-y += -I$(src)/include -I$(src)/minet

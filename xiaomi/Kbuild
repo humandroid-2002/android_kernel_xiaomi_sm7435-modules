@@ -4,6 +4,11 @@ LINUXINCLUDE += -I$(XIAOMI_SRC)/drivers/input/touchscreen/xiaomi
 LINUXINCLUDE += -I$(XIAOMI_SRC)/drivers/input/touchscreen/focaltech_3683g
 LINUXINCLUDE += -I$(XIAOMI_SRC)/drivers/input/touchscreen/focaltech_3683g/focaltech_flash
 
+obj-m += drivers/misc/mi-memory/
+obj-m += drivers/misc/miwill/
+obj-m += drivers/misc/minet/
+obj-m += drivers/misc/miicmpfilter/
+
 obj-m += xiaomi_touch.o
 xiaomi_touch-y := drivers/input/touchscreen/xiaomi/xiaomi_touch.o
 

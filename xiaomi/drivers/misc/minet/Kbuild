@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0
+obj-m += minet.o
+minet-y := minet_core.o minet_nl.o minet_idletimer.o minet_tc_limiter.o
+ccflags-y += -I$(src)
