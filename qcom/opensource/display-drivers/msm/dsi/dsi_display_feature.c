@@ -64,6 +64,7 @@ struct dsi_feature_display_state {
 
 struct dsi_feature_pending_event {
 	struct list_head link;
+	u32 offset;
 	struct disp_event_resp event;
 	u8 data[];
 };
@@ -212,6 +213,7 @@ static void dsi_feature_notify_event(u32 disp_id, u32 type,
 		if (!notify)
 			continue;
 
+		notify->offset = 0;
 		notify->event.base.disp_id = disp_id;
 		notify->event.base.type = type;
 		notify->event.base.length =
@@ -1059,7 +1061,8 @@ static ssize_t dsi_feature_read(struct file *filp, char __user *buffer,
 	struct dsi_feature_client *client = filp->private_data;
 	struct dsi_feature_pending_event *event;
 	unsigned long flags;
-	int ret = 0, length;
+	int ret = 0;
+	u32 length, copy_length;
 	bool put_back;
 
 	ret = mutex_lock_interruptible(&client->event_lock);
@@ -1067,6 +1070,9 @@ static ssize_t dsi_feature_read(struct file *filp, char __user *buffer,
 		return ret;
 
 	for (;;) {
+		if ((size_t)ret >= count)
+			break;
+
 		event = NULL;
 		spin_lock_irqsave(&dsi_feature.clients_lock, flags);
 		if (!list_empty(&client->event_list)) {
@@ -1096,10 +1102,24 @@ static ssize_t dsi_feature_read(struct file *filp, char __user *buffer,
 		}
 
 		length = event->event.base.length;
-		put_back = length > count - ret;
-		if (!put_back &&
-		    copy_to_user(buffer + ret, &event->event, length))
+		if (!length || event->offset >= length) {
+			kfree(event);
+			continue;
+		}
+
+		copy_length = length - event->offset;
+		put_back = copy_length > count - ret;
+		if (put_back)
+			copy_length = count - ret;
+
+		if (copy_to_user(buffer + ret,
+				((u8 *)&event->event) + event->offset,
+				copy_length)) {
 			put_back = true;
+		} else {
+			ret += copy_length;
+			event->offset += copy_length;
+		}
 
 		if (put_back) {
 			spin_lock_irqsave(&dsi_feature.clients_lock, flags);
@@ -1112,7 +1132,6 @@ static ssize_t dsi_feature_read(struct file *filp, char __user *buffer,
 			break;
 		}
 
-		ret += length;
 		kfree(event);
 	}
 
