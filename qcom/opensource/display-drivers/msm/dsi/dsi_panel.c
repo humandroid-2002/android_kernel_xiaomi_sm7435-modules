@@ -5,6 +5,7 @@
  */
 
 #include <linux/delay.h>
+#include <linux/init.h>
 #include <linux/slab.h>
 #include <linux/gpio.h>
 #include <linux/of_gpio.h>
@@ -1869,6 +1870,13 @@ static int dsi_panel_parse_phy_props(struct dsi_panel *panel)
 	} else {
 		props->panel_height_mm = val;
 	}
+
+#if defined(CONFIG_BOOTCONFIG_HWC_IS_PRODUCT_SKU)
+	if (!hwc_is_aosp_rom()) {
+		props->panel_width_mm *= 10;
+		props->panel_height_mm *= 10;
+	}
+#endif
 
 	str = utils->get_property(utils->data,
 			"qcom,mdss-dsi-panel-orientation", NULL);
